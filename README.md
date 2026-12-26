@@ -1,6 +1,6 @@
 # Mini LiveStream Go
 
-Servidor SFU WebRTC em Go (Pion) com salas virtuais, compartilhamento de tela e espectadores no navegador.
+Servidor SFU WebRTC em Go (Pion) com salas virtuais, compartilhamento de tela, câmera ou placa de captura e espectadores no navegador.
 
 ## Requisitos
 
@@ -47,9 +47,17 @@ PORT=9090 ./go-live
 
 ## Como testar
 
-1. Em uma aba, **Criar sala** (com ou sem senha) e clique em **Compartilhar tela**.
+1. Em uma aba, **Criar sala** (com ou sem senha) e clique em **Transmitir**; escolha tela/janela/aba ou câmera/placa de captura.
 2. Em outras abas/navegadores, **Entrar como espectador** com o ID da sala (e senha, se houver).
 3. Feche a aba do host — os espectadores recebem o fim da transmissão.
+
+## Câmera e placa de captura
+
+Em **Transmitir → Câmera ou placa de captura**, escolha o vídeo e a entrada de áudio. O som da placa costuma aparecer como uma entrada separada (ex.: “Digital Audio Interface”), e o navegador pede permissão de microfone para acessá-la.
+
+- O áudio vai em estéreo, sem cancelamento de eco nem redução de ruído.
+- Feche o OBS ou o app da placa se o dispositivo constar como em uso.
+- Fora de `localhost`, o navegador só libera esses dispositivos (e a captura de tela) em HTTPS.
 
 ## Estrutura
 

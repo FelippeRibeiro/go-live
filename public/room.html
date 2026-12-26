@@ -17,7 +17,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600&family=Syne:wght@700;800&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="/css/style.css?v=5" />
+    <link rel="stylesheet" href="/css/style.css?v=8" />
   </head>
   <body class="page-room">
     <div class="atmosphere atmosphere-room" aria-hidden="true"></div>
@@ -46,8 +46,8 @@
       </div>
 
       <div id="host-controls" class="host-controls">
-        <button type="button" id="btn-share" class="btn btn-primary">Compartilhar tela</button>
-        <button type="button" id="btn-stop" class="btn btn-secondary" hidden>Parar compartilhamento</button>
+        <button type="button" id="btn-share" class="btn btn-primary">Transmitir</button>
+        <button type="button" id="btn-stop" class="btn btn-secondary" hidden>Parar transmissão</button>
         <p id="share-hint" class="host-hint">Use ⛶ ou duplo clique para tela cheia.</p>
       </div>
 
@@ -55,7 +55,39 @@
       <p id="room-error" class="error" hidden></p>
     </main>
 
+    <dialog id="source-dialog" class="source-dialog" aria-labelledby="source-title">
+      <h2 id="source-title">O que você quer transmitir?</h2>
+      <div class="source-options">
+        <button type="button" id="source-screen" class="source-option">
+          <strong>Tela, janela ou aba</strong>
+          <span>O navegador mostra a lista em seguida</span>
+        </button>
+        <button type="button" id="source-device" class="source-option" aria-expanded="false" aria-controls="device-panel">
+          <strong>Câmera ou placa de captura</strong>
+          <span>Webcam, HDMI/USB, com som da placa</span>
+        </button>
+      </div>
+
+      <div id="device-panel" class="device-panel" hidden>
+        <video id="device-preview" autoplay playsinline muted></video>
+        <label>
+          Vídeo
+          <select id="device-video"></select>
+        </label>
+        <label>
+          Áudio
+          <select id="device-audio"></select>
+        </label>
+        <p id="device-message" class="device-message" role="status"></p>
+      </div>
+
+      <div class="source-actions">
+        <button type="button" id="source-cancel" class="btn btn-secondary">Cancelar</button>
+        <button type="button" id="source-confirm" class="btn btn-primary" hidden disabled>Iniciar transmissão</button>
+      </div>
+    </dialog>
+
     <script type="module" src="/js/theme.js?v=3"></script>
-    <script type="module" src="/js/webrtc.js?v=7"></script>
+    <script type="module" src="/js/webrtc.js?v=8"></script>
   </body>
 </html>

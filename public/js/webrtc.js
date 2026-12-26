@@ -1,3 +1,5 @@
+import { pickSource } from './source-picker.js?v=1';
+
 const params = new URLSearchParams(window.location.search);
 const roomId = params.get('room') || '';
 const role = params.get('role') || 'subscriber';
@@ -97,12 +99,17 @@ const iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
 /** Bitrate alto para tela local (8 Mbps) — o browser adapta se a rede não aguentar. */
 const VIDEO_MAX_BITRATE = 8_000_000;
 const VIDEO_MAX_FRAMERATE = 30;
+/** Câmera/placa de captura: jogo pede fluidez. */
+const DEVICE_MAX_FRAMERATE = 60;
+const AUDIO_MAX_BITRATE = 192_000;
 
 let pc = null;
 let localStream = null;
 let micStream = null;
 let ws = null;
 let publishRequestPending = false;
+/** Fonte escolhida, aguardando o servidor liberar a transmissão. */
+let pendingSource = null;
 const pendingCandidates = [];
 
 function wsURL() {
@@ -114,6 +121,27 @@ function send(msg) {
   if (ws?.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(msg));
   }
+}
+
+/**
+ * O Opus do WebRTC é mono por padrão: sem stereo=1 no SDP de quem recebe,
+ * o navegador mistura os dois canais.
+ */
+function withStereoOpus(sdp) {
+  const payload = sdp.match(/^a=rtpmap:(\d+) opus\/48000/im)?.[1];
+  if (!payload) return sdp;
+  return sdp.replace(new RegExp(`^(a=fmtp:${payload} )(.*)$`, 'm'), (_, prefix, value) => {
+    const kept = value
+      .trim()
+      .split(';')
+      .filter((p) => p && !/^\s*(stereo|sprop-stereo|maxaveragebitrate)=/.test(p));
+    return `${prefix}${[...kept, 'stereo=1', 'sprop-stereo=1', `maxaveragebitrate=${AUDIO_MAX_BITRATE}`].join(';')}`;
+  });
+}
+
+function dropPendingSource() {
+  pendingSource?.stream?.getTracks().forEach((t) => t.stop());
+  pendingSource = null;
 }
 
 async function ensurePC() {
@@ -184,13 +212,14 @@ async function handleOffer(sdp) {
   await peer.setRemoteDescription({ type: 'offer', sdp });
   await flushCandidates();
   const answer = await peer.createAnswer();
-  await peer.setLocalDescription(answer);
-  send({ action: 'answer', sdp: answer.sdp, type: 'answer' });
+  const answerSdp = withStereoOpus(answer.sdp);
+  await peer.setLocalDescription({ type: 'answer', sdp: answerSdp });
+  send({ action: 'answer', sdp: answerSdp, type: 'answer' });
 }
 
 async function handleAnswer(sdp) {
   if (!pc) return;
-  await pc.setRemoteDescription({ type: 'answer', sdp });
+  await pc.setRemoteDescription({ type: 'answer', sdp: withStereoOpus(sdp) });
   await flushCandidates();
 }
 
@@ -237,7 +266,7 @@ function connect() {
         roomNameEl.textContent = msg.name || 'Sala';
         currentRole = msg.role || currentRole;
         updateRoleUI();
-        setStatus(currentRole === 'publisher' ? 'Pronto. Clique em Compartilhar tela.' : 'Na sala. Aguardando transmissão…');
+        setStatus(currentRole === 'publisher' ? 'Pronto. Clique em Transmitir.' : 'Na sala. Aguardando transmissão…');
         if (currentRole === 'subscriber') setHint(true, 'Aguardando transmissão…');
         break;
 
@@ -256,18 +285,19 @@ function connect() {
       case 'ended':
         setHint(true, 'Aguardando transmissão…');
         setStatus(
-          currentRole === 'publisher' ? 'Pronto. Clique em Compartilhar tela.' : msg.message === 'stream stopped' ? 'Transmissão pausada — aguardando o host…' : 'Host saiu. A sala continua aberta.',
+          currentRole === 'publisher' ? 'Pronto. Clique em Transmitir.' : msg.message === 'stream stopped' ? 'Transmissão pausada — aguardando o host…' : 'Host saiu. A sala continua aberta.',
         );
         clearRemoteMedia();
         break;
 
       case 'stopped':
-        setHint(true, 'Compartilhamento parado');
-        setStatus('Pronto. Clique em Compartilhar tela.');
+        setHint(true, 'Transmissão parada');
+        setStatus('Pronto. Clique em Transmitir.');
         break;
 
       case 'live_active':
         publishRequestPending = false;
+        dropPendingSource();
         alert(msg.message || 'Já existe uma transmissão ativa nesta sala.');
         setStatus('Transmissão ativa — aguarde para transmitir.');
         break;
@@ -276,11 +306,16 @@ function connect() {
         currentRole = 'publisher';
         updateRoleUI();
         publishRequestPending = false;
-        await startShare();
+        if (pendingSource) {
+          const source = pendingSource;
+          pendingSource = null;
+          await startShare(source);
+        }
         break;
 
       case 'error':
         publishRequestPending = false;
+        dropPendingSource();
         if (msg.message === 'room not found' || msg.message === 'invalid room_id') {
           window.location.replace('/?missing=1');
           return;
@@ -298,6 +333,8 @@ function connect() {
   };
 
   ws.onclose = () => {
+    publishRequestPending = false;
+    dropPendingSource();
     setStatus('Desconectado do servidor');
   };
 
@@ -334,7 +371,7 @@ function clearLocalMedia() {
   }
 }
 
-async function tuneVideoSender(peer) {
+async function tuneVideoSender(peer, { maxFramerate, degradationPreference }) {
   const sender = peer.getSenders().find((s) => s.track?.kind === 'video');
   if (!sender) return;
   const params = sender.getParameters();
@@ -342,8 +379,8 @@ async function tuneVideoSender(peer) {
     params.encodings = [{}];
   }
   params.encodings[0].maxBitrate = VIDEO_MAX_BITRATE;
-  params.encodings[0].maxFramerate = VIDEO_MAX_FRAMERATE;
-  params.degradationPreference = 'maintain-resolution';
+  params.encodings[0].maxFramerate = maxFramerate;
+  params.degradationPreference = degradationPreference;
   try {
     await sender.setParameters(params);
   } catch (err) {
@@ -396,7 +433,7 @@ async function captureDisplayWithAudio() {
   return displayStream;
 }
 
-async function startShare() {
+async function startShare(source) {
   setError('');
   try {
     if (pc) {
@@ -405,8 +442,13 @@ async function startShare() {
     }
     pendingCandidates.length = 0;
 
-    const stream = await captureDisplayWithAudio();
+    const fromDevice = source.type === 'device';
+    const stream = fromDevice ? source.stream : await captureDisplayWithAudio();
     localStream = stream;
+    if (fromDevice) {
+      stream.getVideoTracks()[0].contentHint = 'motion';
+      setStatus(stream.getAudioTracks().length ? 'Transmitindo' : 'Transmitindo sem áudio');
+    }
     preview.srcObject = stream;
     preview.muted = true;
     preview.hidden = false;
@@ -421,7 +463,12 @@ async function startShare() {
       };
     }
 
-    await tuneVideoSender(peer);
+    await tuneVideoSender(
+      peer,
+      fromDevice
+        ? { maxFramerate: DEVICE_MAX_FRAMERATE, degradationPreference: 'balanced' }
+        : { maxFramerate: VIDEO_MAX_FRAMERATE, degradationPreference: 'maintain-resolution' },
+    );
 
     const offer = await peer.createOffer();
     await peer.setLocalDescription(offer);
@@ -433,20 +480,28 @@ async function startShare() {
       setStatus('Transmitindo');
     }
   } catch (err) {
-    setError(err.message || 'Não foi possível compartilhar a tela');
+    setError(err.message || 'Não foi possível iniciar a transmissão');
     clearLocalMedia();
     btnShare.hidden = false;
     btnStop.hidden = true;
   }
 }
 
-function requestShare() {
+async function requestShare() {
   setError('');
-  if (currentRole === 'publisher') {
-    startShare();
+  if (publishRequestPending) return;
+  const source = await pickSource();
+  if (!source) return;
+  if (ws?.readyState !== WebSocket.OPEN) {
+    source.stream?.getTracks().forEach((t) => t.stop());
+    setError('Sem conexão com o servidor. Recarregue a página.');
     return;
   }
-  if (publishRequestPending) return;
+  if (currentRole === 'publisher') {
+    await startShare(source);
+    return;
+  }
+  pendingSource = source;
   publishRequestPending = true;
   setStatus('Verificando se há transmissão ativa…');
   send({ action: 'request_publish' });
@@ -457,8 +512,8 @@ function stopShare() {
   clearLocalMedia();
   btnShare.hidden = false;
   btnStop.hidden = true;
-  setHint(true, 'Compartilhamento parado');
-  setStatus('Pronto. Clique em Compartilhar tela.');
+  setHint(true, 'Transmissão parada');
+  setStatus('Pronto. Clique em Transmitir.');
 }
 
 remote?.addEventListener('click', () => {
