@@ -11,6 +11,9 @@ const stageFrame = document.getElementById('stage-frame');
 const stageHint = document.getElementById('stage-hint');
 const btnShare = document.getElementById('btn-share');
 const btnStop = document.getElementById('btn-stop');
+const btnMic = document.getElementById('btn-mic');
+const micLabel = document.getElementById('mic-label');
+const viewerCountEl = document.getElementById('viewer-count');
 const btnCopyLink = document.getElementById('btn-copy-link');
 const btnFullscreen = document.getElementById('btn-fullscreen');
 const shareHint = document.getElementById('share-hint');
@@ -106,6 +109,10 @@ const AUDIO_MAX_BITRATE = 192_000;
 let pc = null;
 let localStream = null;
 let micStream = null;
+/** Mixa o som da fonte com o microfone numa única faixa, para ligar/desligar sem renegociar. */
+let audioCtx = null;
+let audioMix = null;
+let micOn = false;
 let ws = null;
 let publishRequestPending = false;
 /** Fonte escolhida, aguardando o servidor liberar a transmissão. */
@@ -270,6 +277,11 @@ function connect() {
         if (currentRole === 'subscriber') setHint(true, 'Aguardando transmissão…');
         break;
 
+      case 'viewers':
+        viewerCountEl.textContent = `${msg.count} assistindo`;
+        viewerCountEl.hidden = false;
+        break;
+
       case 'offer':
         await handleOffer(msg.sdp);
         break;
@@ -335,6 +347,7 @@ function connect() {
   ws.onclose = () => {
     publishRequestPending = false;
     dropPendingSource();
+    viewerCountEl.hidden = true;
     setStatus('Desconectado do servidor');
   };
 
@@ -352,15 +365,95 @@ function clearRemoteMedia() {
   }
 }
 
+function updateMicUI() {
+  micLabel.textContent = micOn ? 'Mutar microfone' : 'Ligar microfone';
+  btnMic.classList.toggle('mic-on', micOn);
+}
+
+function releaseMic() {
+  micStream?.getTracks().forEach((t) => t.stop());
+  micStream = null;
+  micOn = false;
+  updateMicUI();
+}
+
+function closeAudioMix() {
+  releaseMic();
+  audioCtx?.close().catch(() => {});
+  audioCtx = null;
+  audioMix = null;
+}
+
+/** Faixa de áudio enviada na live: som da fonte (se houver) + microfone, que começa desligado. */
+function createMixedAudioTrack(stream) {
+  closeAudioMix();
+  audioCtx = new AudioContext();
+  audioMix = audioCtx.createMediaStreamDestination();
+  // Silêncio contínuo: sem ele a faixa só envia pacotes ao ligar o microfone, e a
+  // renegociação tardia no servidor derruba quem está assistindo.
+  const silence = audioCtx.createConstantSource();
+  silence.offset.value = 0;
+  silence.connect(audioMix);
+  silence.start();
+  if (stream.getAudioTracks().length) {
+    audioCtx.createMediaStreamSource(new MediaStream(stream.getAudioTracks())).connect(audioMix);
+  }
+  audioCtx.resume().catch(() => {});
+  return audioMix.stream.getAudioTracks()[0];
+}
+
+async function toggleMic() {
+  if (!audioCtx) return;
+  setError('');
+
+  if (micStream) {
+    micOn = !micOn;
+    micStream.getAudioTracks().forEach((t) => (t.enabled = micOn));
+    updateMicUI();
+    return;
+  }
+
+  const ctx = audioCtx;
+  btnMic.disabled = true;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      video: false,
+    });
+    // A transmissão pode ter parado enquanto o navegador pedia permissão.
+    if (audioCtx !== ctx) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    micStream = stream;
+    micOn = true;
+    ctx.createMediaStreamSource(stream).connect(audioMix);
+    stream.getAudioTracks()[0].onended = () => {
+      if (micStream !== stream) return;
+      releaseMic();
+      setError('O microfone foi desconectado.');
+    };
+    updateMicUI();
+  } catch (err) {
+    console.warn('mic failed', err);
+    if (audioCtx === ctx) {
+      setError(
+        err.name === 'NotAllowedError'
+          ? 'Permissão negada. Libere o microfone para este site no navegador.'
+          : 'Não foi possível ligar o microfone.',
+      );
+    }
+  } finally {
+    btnMic.disabled = false;
+  }
+}
+
 function clearLocalMedia() {
   if (localStream) {
     localStream.getTracks().forEach((t) => t.stop());
     localStream = null;
   }
-  if (micStream) {
-    micStream.getTracks().forEach((t) => t.stop());
-    micStream = null;
-  }
+  closeAudioMix();
   preview.srcObject = null;
   preview.hidden = true;
   remote.hidden = false;
@@ -411,25 +504,6 @@ async function captureDisplayWithAudio() {
     videoTrack.contentHint = 'detail';
   }
 
-  if (displayStream.getAudioTracks().length === 0) {
-    try {
-      micStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-        video: false,
-      });
-      for (const t of micStream.getAudioTracks()) {
-        displayStream.addTrack(t);
-      }
-      setStatus('Transmitindo (áudio via microfone — marque “Compartilhar áudio” no diálogo se quiser áudio do sistema)');
-    } catch {
-      setStatus('Transmitindo sem áudio (navegador não liberou captura de som)');
-    }
-  }
-
   return displayStream;
 }
 
@@ -447,7 +521,6 @@ async function startShare(source) {
     localStream = stream;
     if (fromDevice) {
       stream.getVideoTracks()[0].contentHint = 'motion';
-      setStatus(stream.getAudioTracks().length ? 'Transmitindo' : 'Transmitindo sem áudio');
     }
     preview.srcObject = stream;
     preview.muted = true;
@@ -456,12 +529,11 @@ async function startShare(source) {
     setHint(false);
 
     const peer = await ensurePC();
-    for (const track of stream.getTracks()) {
-      peer.addTrack(track, stream);
-      track.onended = () => {
-        if (track.kind === 'video') stopShare();
-      };
+    const outgoing = new MediaStream([...stream.getVideoTracks(), createMixedAudioTrack(stream)]);
+    for (const track of outgoing.getTracks()) {
+      peer.addTrack(track, outgoing);
     }
+    stream.getVideoTracks()[0].onended = stopShare;
 
     await tuneVideoSender(
       peer,
@@ -476,14 +548,16 @@ async function startShare(source) {
 
     btnShare.hidden = true;
     btnStop.hidden = false;
-    if (!statusEl.textContent.includes('áudio')) {
-      setStatus('Transmitindo');
-    }
+    btnMic.hidden = false;
+    setStatus(
+      stream.getAudioTracks().length ? 'Transmitindo' : 'Transmitindo sem som — ligue o microfone para falar',
+    );
   } catch (err) {
     setError(err.message || 'Não foi possível iniciar a transmissão');
     clearLocalMedia();
     btnShare.hidden = false;
     btnStop.hidden = true;
+    btnMic.hidden = true;
   }
 }
 
@@ -512,6 +586,7 @@ function stopShare() {
   clearLocalMedia();
   btnShare.hidden = false;
   btnStop.hidden = true;
+  btnMic.hidden = true;
   setHint(true, 'Transmissão parada');
   setStatus('Pronto. Clique em Transmitir.');
 }
@@ -551,6 +626,7 @@ stageFrame?.addEventListener('dblclick', toggleFullscreen);
 
 btnShare?.addEventListener('click', requestShare);
 btnStop?.addEventListener('click', stopShare);
+btnMic?.addEventListener('click', toggleMic);
 btnCopyLink?.addEventListener('click', copyLiveLink);
 
 connect();

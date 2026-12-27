@@ -51,6 +51,7 @@ type Room struct {
 
 	mu          sync.RWMutex
 	negotiateMu sync.Mutex
+	viewersMu   sync.Mutex // mantém os avisos de contagem em ordem
 	publisher   *Peer
 	subscribers map[string]*Peer
 	tracks      map[string]*webrtc.TrackLocalStaticRTP // keyed by track kind (audio/video) + id
@@ -71,11 +72,33 @@ func NewRoom(id, name, password, creatorIP string) *Room {
 }
 
 func (r *Room) notifyChange() {
+	go r.broadcastViewers()
 	if r.onChange == nil {
 		return
 	}
 	// Assíncrono: nunca notificar o hub sob r.mu (evita deadlock com ListPublic/PublicSnapshot).
 	go r.onChange()
+}
+
+// broadcastViewers envia a contagem de espectadores a todos na sala. Não chamar sob r.mu.
+func (r *Room) broadcastViewers() {
+	r.viewersMu.Lock()
+	defer r.viewersMu.Unlock()
+
+	r.mu.RLock()
+	count := len(r.subscribers)
+	senders := make([]Sender, 0, count+1)
+	if r.publisher != nil {
+		senders = append(senders, r.publisher.Sender)
+	}
+	for _, s := range r.subscribers {
+		senders = append(senders, s.Sender)
+	}
+	r.mu.RUnlock()
+
+	for _, s := range senders {
+		_ = s.SendJSON(map[string]any{"action": "viewers", "count": count})
+	}
 }
 
 // PublicSnapshot builds a hub card for this room (caller must ensure it is public).
@@ -248,6 +271,7 @@ func (r *Room) AddPublisher(peerID string, sender Sender) (*Peer, error) {
 	})
 
 	log.Printf("publisher joined room=%s peer=%s", r.ID, peerID)
+	go r.broadcastViewers()
 	return peer, nil
 }
 

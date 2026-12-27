@@ -811,6 +811,26 @@ input:focus {
   margin-top: 1.25rem;
 }
 
+.btn-mic {
+  gap: 0.5rem;
+}
+
+.btn-mic:not(.mic-on) .mic-icon-on,
+.btn-mic.mic-on .mic-icon-off {
+  display: none;
+}
+
+.viewer-count {
+  white-space: nowrap;
+}
+
+/* Microfone aberto: destaque para não esquecer ligado. */
+.host-controls .btn.mic-on {
+  color: #fff;
+  background: #b91c1c;
+  border-color: #b91c1c;
+}
+
 /* .btn define display e venceria o atributo hidden. */
 .btn[hidden] {
   display: none;
